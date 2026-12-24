@@ -19,6 +19,13 @@ internal static partial class LyricsSourcePolicy
         ContainsAny(sourceId, "qqmusic", "tencent");
 
     /// <summary>
+    /// 优先遵循宿主按逐应用配置裁决的 <see cref="LyricRequest.AllowOnlineLyrics"/> 标志；
+    /// 仅在旧宿主未传递该标志（为 null）时回退至默认规则 <see cref="ShouldFetch(string?)"/>。
+    /// </summary>
+    public static bool ShouldFetch(LyricRequest request) =>
+        request.AllowOnlineLyrics ?? ShouldFetch(request.PlaybackSourceId);
+
+    /// <summary>
     /// 这个来源要不要搜词。浏览器和视频 App 的 SMTC 标题是视频标题不是歌名，
     /// 搜出来也必然对不上进度，默认直接跳过。
     /// </summary>

@@ -13,6 +13,8 @@ using DimensionalRadio.App.Views;
 using DimensionalRadio.Core;
 using DimensionalRadio.Core.Diagnostics;
 using DimensionalRadio.Core.Lighting;
+using DimensionalRadio.Core.Media;
+using DimensionalRadio.Core.Media.Playback;
 using DimensionalRadio.Core.Plugins;
 using DimensionalRadio.Core.Storage;
 using DimensionalRadio.Core.Themes;
@@ -250,6 +252,145 @@ public sealed partial class HotkeyItemVm : ObservableObject
     }
 }
 
+/// <summary>设置页「音源管理」里的单个 SMTC 应用配置行。</summary>
+public sealed partial class SmtcSourceItemVm : ObservableObject
+{
+    private readonly Action _onChanged;
+    private bool _suppress;
+    private bool? _explicitEnabled;
+    private bool? _explicitAllowOnlineLyrics;
+    private int? _explicitProgressLeadMs;
+    private bool _globalIgnoreBrowser;
+    private int _globalProgressLeadMs;
+
+    public SmtcSourceItemVm(
+        string sourceKey,
+        string displayName,
+        bool isActive,
+        bool isPlaying,
+        bool isLocked,
+        SmtcSourceConfig? stored,
+        bool globalIgnoreBrowser,
+        int globalProgressLeadMs,
+        Action onChanged)
+    {
+        SourceKey = sourceKey;
+        DisplayName = string.IsNullOrWhiteSpace(displayName)
+            ? PlaybackSourceCatalog.Resolve(sourceKey).DisplayName
+            : displayName;
+        IsActive = isActive;
+        IsPlaying = isPlaying;
+        IsLocked = isLocked;
+        _explicitEnabled = stored?.Enabled;
+        _explicitAllowOnlineLyrics = stored?.AllowOnlineLyrics;
+        _explicitProgressLeadMs = stored?.ProgressLeadMs;
+        _globalIgnoreBrowser = globalIgnoreBrowser;
+        _globalProgressLeadMs = globalProgressLeadMs;
+        _onChanged = onChanged;
+
+        _suppress = true;
+        _enabled = ComputeEffectiveEnabled();
+        _allowOnlineLyrics = ComputeEffectiveAllowOnlineLyrics(_enabled);
+        _progressLeadMs = _explicitProgressLeadMs ?? _globalProgressLeadMs;
+        _suppress = false;
+    }
+
+    public string SourceKey { get; }
+    public string DisplayName { get; }
+    public bool IsActive { get; }
+    public bool IsPlaying { get; }
+    public bool IsLocked { get; }
+
+    public string StatusText => IsLocked ? "已锁定" : IsPlaying ? "播放中" : IsActive ? "活跃" : string.Empty;
+    public bool HasStatus => !string.IsNullOrWhiteSpace(StatusText);
+    public bool HasCustomProgressLead => _explicitProgressLeadMs.HasValue;
+    public string ProgressLeadText => _explicitProgressLeadMs is { } ms
+        ? $"{ms:+0;-0;0} ms"
+        : $"跟随全局 ({_globalProgressLeadMs:+0;-0;0} ms)";
+
+    [ObservableProperty] private bool _enabled;
+    [ObservableProperty] private bool _allowOnlineLyrics;
+    [ObservableProperty] private double _progressLeadMs;
+
+    partial void OnEnabledChanged(bool value)
+    {
+        if (_suppress) return;
+        _explicitEnabled = value;
+        if (!_explicitAllowOnlineLyrics.HasValue)
+        {
+            _suppress = true;
+            AllowOnlineLyrics = ComputeEffectiveAllowOnlineLyrics(value);
+            _suppress = false;
+        }
+        _onChanged();
+    }
+
+    partial void OnAllowOnlineLyricsChanged(bool value)
+    {
+        if (_suppress) return;
+        _explicitAllowOnlineLyrics = value;
+        _onChanged();
+    }
+
+    partial void OnProgressLeadMsChanged(double value)
+    {
+        if (_suppress) return;
+        _explicitProgressLeadMs = (int)Math.Round(value);
+        OnPropertyChanged(nameof(HasCustomProgressLead));
+        OnPropertyChanged(nameof(ProgressLeadText));
+        _onChanged();
+    }
+
+    [RelayCommand]
+    private void ResetProgressLead()
+    {
+        if (!_explicitProgressLeadMs.HasValue) return;
+        _explicitProgressLeadMs = null;
+        _suppress = true;
+        ProgressLeadMs = _globalProgressLeadMs;
+        _suppress = false;
+        OnPropertyChanged(nameof(HasCustomProgressLead));
+        OnPropertyChanged(nameof(ProgressLeadText));
+        _onChanged();
+    }
+
+    public void SyncGlobalDefaults(bool ignoreBrowser, int globalProgressLeadMs)
+    {
+        _globalIgnoreBrowser = ignoreBrowser;
+        _globalProgressLeadMs = globalProgressLeadMs;
+
+        _suppress = true;
+        if (!_explicitEnabled.HasValue)
+            Enabled = ComputeEffectiveEnabled();
+        if (!_explicitAllowOnlineLyrics.HasValue)
+            AllowOnlineLyrics = ComputeEffectiveAllowOnlineLyrics(Enabled);
+        if (!_explicitProgressLeadMs.HasValue)
+            ProgressLeadMs = globalProgressLeadMs;
+        _suppress = false;
+
+        OnPropertyChanged(nameof(ProgressLeadText));
+    }
+
+    public SmtcSourceConfig ToConfig() => new()
+    {
+        DisplayName = DisplayName,
+        Enabled = _explicitEnabled,
+        ProgressLeadMs = _explicitProgressLeadMs,
+        AllowOnlineLyrics = _explicitAllowOnlineLyrics
+    };
+
+    private bool ComputeEffectiveEnabled() =>
+        _explicitEnabled ?? (!_globalIgnoreBrowser || !PlaybackSourceCatalog.IsBrowserSource(SourceKey));
+
+    private bool ComputeEffectiveAllowOnlineLyrics(bool effectiveEnabled)
+    {
+        if (_explicitAllowOnlineLyrics is { } explicitAllow) return explicitAllow;
+        if (PlaybackSourceCatalog.IsVideoAppSource(SourceKey)) return false;
+        if (PlaybackSourceCatalog.IsBrowserSource(SourceKey)) return effectiveEnabled;
+        return true;
+    }
+}
+
 /// <summary>
 /// 设置：能改的东西一定会生效。做不了的（开机启动、托盘）就不放上来占位。
 /// </summary>
@@ -417,6 +558,9 @@ public partial class SettingsViewModel : ObservableObject, IRefreshable
     /// <summary>播放器上报位置和实际出声的差，单位毫秒，拖动当场生效。</summary>
     [ObservableProperty] private double _progressLeadMs;
     [ObservableProperty] private string _progressLeadText = "0 ms";
+    [ObservableProperty] private ObservableCollection<SmtcSourceItemVm> _smtcSourceItems = [];
+    public bool HasSmtcSourceItems => SmtcSourceItems.Count > 0;
+    public bool HasNoSmtcSourceItems => SmtcSourceItems.Count == 0;
     [ObservableProperty] private PluginMirror _mirror = PluginMirror.GitHub;
 
     /// <summary>接在这台机器上的显示器，0 是主屏。插拔显示器后 Refresh 会重建。</summary>
@@ -1883,6 +2027,12 @@ public partial class SettingsViewModel : ObservableObject, IRefreshable
         var selectedMonitors = ToastMonitors.Where(m => m.IsSelected).Select(m => m.Index).ToList();
         settings.TrackToastMonitors = selectedMonitors.Count > 0 ? selectedMonitors : [0];
         settings.IgnoreBrowserSmtc = IgnoreBrowserSmtc;
+        var smtcSources = new Dictionary<string, SmtcSourceConfig>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (key, value) in settings.SmtcSources)
+            smtcSources[key] = value.Clone();
+        foreach (var item in SmtcSourceItems)
+            smtcSources[item.SourceKey] = item.ToConfig();
+        settings.SmtcSources = smtcSources;
         settings.TelemetryEnabled = TelemetryEnabled;
         settings.HotkeysEnabled = HotkeysEnabled;
         settings.Hotkeys = HotkeyItems.ToDictionary(item => item.Id, item => item.Gesture, StringComparer.OrdinalIgnoreCase);
@@ -2163,6 +2313,7 @@ public partial class SettingsViewModel : ObservableObject, IRefreshable
         TrackToastPerMonitorPosition = settings.TrackToastPerMonitorPosition;
 
         IgnoreBrowserSmtc = settings.IgnoreBrowserSmtc;
+        ReloadSmtcSourceItems(settings);
         TelemetryEnabled = settings.TelemetryEnabled;
         HotkeysEnabled = settings.HotkeysEnabled;
 
@@ -2435,7 +2586,10 @@ public partial class SettingsViewModel : ObservableObject, IRefreshable
 
     partial void OnProgressLeadMsChanged(double value)
     {
-        ProgressLeadText = $"{(int)Math.Round(value):+0;-0;0} ms";
+        var rounded = (int)Math.Round(value);
+        ProgressLeadText = $"{rounded:+0;-0;0} ms";
+        foreach (var item in SmtcSourceItems)
+            item.SyncGlobalDefaults(IgnoreBrowserSmtc, rounded);
         ScheduleSave();
     }
 
@@ -2707,7 +2861,68 @@ private void OnToastMonitorToggled()
         }
         ScheduleSave();
     }
-    partial void OnIgnoreBrowserSmtcChanged(bool value) => ScheduleSave();
+    partial void OnIgnoreBrowserSmtcChanged(bool value)
+    {
+        var roundedLead = (int)Math.Round(ProgressLeadMs);
+        foreach (var item in SmtcSourceItems)
+            item.SyncGlobalDefaults(value, roundedLead);
+        ScheduleSave();
+    }
+
+    [RelayCommand]
+    private void RefreshSmtcSources() => ReloadSmtcSourceItems(_runtime.Settings);
+
+    private void ReloadSmtcSourceItems(RadioSettings settings)
+    {
+        var activeSessions = _runtime.GetActiveSmtcSessions();
+        var activeByKey = new Dictionary<string, SmtcSessionSummary>(StringComparer.OrdinalIgnoreCase);
+        foreach (var session in activeSessions)
+        {
+            if (string.IsNullOrWhiteSpace(session.SourceKey)) continue;
+            if (!activeByKey.TryGetValue(session.SourceKey, out var existing) ||
+                session.IsLocked || (session.IsPlaying && !existing.IsPlaying))
+            {
+                activeByKey[session.SourceKey] = session;
+            }
+        }
+
+        var keys = new HashSet<string>(settings.SmtcSources.Keys, StringComparer.OrdinalIgnoreCase);
+        foreach (var key in activeByKey.Keys) keys.Add(key);
+
+        var items = new List<SmtcSourceItemVm>(keys.Count);
+        foreach (var key in keys)
+        {
+            settings.SmtcSources.TryGetValue(key, out var stored);
+            var isActive = activeByKey.TryGetValue(key, out var active);
+            var displayName = !string.IsNullOrWhiteSpace(active?.DisplayName)
+                ? active.DisplayName
+                : !string.IsNullOrWhiteSpace(stored?.DisplayName)
+                    ? stored.DisplayName
+                    : PlaybackSourceCatalog.Resolve(key).DisplayName;
+
+            items.Add(new SmtcSourceItemVm(
+                sourceKey: key,
+                displayName: displayName,
+                isActive: isActive,
+                isPlaying: active?.IsPlaying ?? false,
+                isLocked: active?.IsLocked ?? false,
+                stored: stored,
+                globalIgnoreBrowser: settings.IgnoreBrowserSmtc,
+                globalProgressLeadMs: settings.ProgressLeadMs,
+                onChanged: ScheduleSave));
+        }
+
+        var ordered = items
+            .OrderByDescending(i => i.IsLocked)
+            .ThenByDescending(i => i.IsPlaying)
+            .ThenByDescending(i => i.IsActive)
+            .ThenBy(i => i.DisplayName, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+
+        SmtcSourceItems = new ObservableCollection<SmtcSourceItemVm>(ordered);
+        OnPropertyChanged(nameof(HasSmtcSourceItems));
+        OnPropertyChanged(nameof(HasNoSmtcSourceItems));
+    }
     partial void OnTelemetryEnabledChanged(bool value) => ScheduleSave();
     partial void OnSelectedWallpaperPauseModeChanged(WallpaperPauseModeOption? value) => ScheduleSave();
     partial void OnPauseOnBatteryChanged(bool value) => ScheduleSave();
@@ -3065,6 +3280,7 @@ private void OnToastMonitorToggled()
             new("正在播放显示热评", "常规 · 跟播与识别", "正在播放页歌词下方轮播显示网易云热评和光玉寄语", "热评 评论 网易云 光玉 献给麻枝准先生的光玉 纪念墙 麻枝准 正在播放 歌词 轮播", SelectGeneral),
             new("进度补偿", "常规 · 跟播与识别", "调节播放器上报位置与实际出声之间的毫秒级时差", "补偿 延迟 偏移 提前 毫秒 lead", SelectGeneral),
             new("忽略浏览器媒体", "常规 · 跟播与识别", "跳过浏览器标签页播放的媒体会话，避免误识别", "浏览器 chrome edge firefox smtc 忽略", SelectGeneral),
+            new("音源管理", "常规 · 跟播与识别", "按应用单独控制启用状态、在线歌词与独立进度补偿", "音源 播放器 smtc 浏览器 网页音乐 歌词 屏蔽 锁定 延迟 补偿", SelectGeneral),
             new("识别门槛", "常规 · 跟播与识别", "调整歌名匹配作品时的最低置信度阈值", "识别 阈值 灵敏度 匹配 置信度", SelectGeneral),
 
             // 常规 · 仓库线路

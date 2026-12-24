@@ -52,12 +52,118 @@ public static class PlaybackSourceCatalog
         new("apple", "Apple Music", PlaybackTimelineKind.AppleMusicClock, false,
             null, ["AppleMusic"], ["AppleInc.AppleMusic"]),
         new("spotify", "Spotify", PlaybackTimelineKind.Smtc, false,
-            "Spotify.exe", ["Spotify"], ["SpotifyAB.SpotifyMusic"]),
+            "Spotify.exe", ["Spotify"], ["SpotifyAB.SpotifyMusic", "spotify"]),
         new("soda", "汽水音乐", PlaybackTimelineKind.Smtc, false,
             null, ["SodaMusic", "LunaMusic", "QishuiMusic"], ["soda", "luna", "qishui"]),
-        new("browser", "浏览器", PlaybackTimelineKind.Smtc, false,
-            null, ["msedge", "chrome", "firefox"], ["microsoftedge", "chrome", "firefox"])
+        new("msedge", "Microsoft Edge", PlaybackTimelineKind.Smtc, false,
+            "msedge.exe", ["msedge"], ["msedge", "microsoftedge"]),
+        new("chrome", "Google Chrome", PlaybackTimelineKind.Smtc, false,
+            "chrome.exe", ["chrome"], ["chrome", "chromium"]),
+        new("firefox", "Firefox", PlaybackTimelineKind.Smtc, false,
+            "firefox.exe", ["firefox"], ["firefox"]),
+        new("brave", "Brave", PlaybackTimelineKind.Smtc, false,
+            "brave.exe", ["brave"], ["brave"]),
+        new("opera", "Opera", PlaybackTimelineKind.Smtc, false,
+            "opera.exe", ["opera"], ["opera"]),
+        new("vivaldi", "Vivaldi", PlaybackTimelineKind.Smtc, false,
+            "vivaldi.exe", ["vivaldi"], ["vivaldi"]),
+        new("arc", "Arc", PlaybackTimelineKind.Smtc, false,
+            "Arc.exe", ["Arc"], ["thebrowsercompany.arc"])
     ];
+
+    private static readonly string[] BrowserContainsTokens =
+    [
+        "chrome", "msedge", "microsoftedge", "firefox", "brave", "opera", "vivaldi",
+        "360chrome", "360se", "qqbrowser", "quark", "centbrowser", "sogouexplorer",
+        "liebao", "ucbrowser", "floorp", "waterfox", "chromium", "yandex", "maxthon",
+        "thebrowsercompany.arc"
+    ];
+
+    private static readonly string[] BrowserExactTokens =
+    [
+        "edge", "arc", "zen", "tor"
+    ];
+
+    private static readonly string[] VideoAppTokens =
+    [
+        "bilibili", "哔哩哔哩", "嗶哩嗶哩", "douyin", "抖音", "tiktok", "youtube",
+        "iqiyi", "爱奇艺", "愛奇藝", "qqlive", "腾讯视频", "騰訊視頻", "youku", "优酷", "優酷",
+        "mangotv", "mgtv", "netflix", "potplayer", "vlc", "mpv", "mpc-hc", "mpc-be"
+    ];
+
+    /// <summary>
+    /// 把格式各异的 SMTC SourceAppUserModelId（打包 UWP AUMID、Win32 路径或进程名）
+    /// 归并成稳定的小写配置键，避免同一播放器反复生成重复配置项。
+    /// </summary>
+    public static string NormalizeSourceKey(string? sourceId)
+    {
+        var raw = sourceId?.Trim() ?? string.Empty;
+        if (raw.Length == 0) return string.Empty;
+
+        var known = Known.FirstOrDefault(item =>
+            item.Markers.Any(marker => raw.Contains(marker, StringComparison.OrdinalIgnoreCase)));
+        if (known is not null) return known.Key;
+
+        // Win32 路径统一取文件名（同时兼容反斜杠与正斜杠）
+        var lastSlash = raw.LastIndexOfAny(['\\', '/']);
+        if (lastSlash >= 0 && lastSlash < raw.Length - 1)
+            raw = raw[(lastSlash + 1)..];
+
+        if (raw.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            raw = raw[..^4];
+
+        // 打包 UWP AUMID 形如 PackageName_PublisherHash!AppId，去掉中间随机发布者哈希保留稳定包名+应用段。
+        var bang = raw.IndexOf('!');
+        if (bang > 0)
+        {
+            var packagePart = raw[..bang];
+            var appPart = raw[(bang + 1)..];
+            var underscore = packagePart.LastIndexOf('_');
+            if (underscore > 0)
+                packagePart = packagePart[..underscore];
+
+            raw = appPart.Length > 0 ? $"{packagePart}!{appPart}" : packagePart;
+        }
+
+        return raw.Trim().ToLowerInvariant();
+    }
+
+    /// <summary>判断给定 SMTC 来源标识是否属于浏览器。</summary>
+    public static bool IsBrowserSource(string? sourceId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceId)) return false;
+
+        foreach (var token in BrowserContainsTokens)
+        {
+            if (sourceId.Contains(token, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        var normalized = NormalizeSourceKey(sourceId);
+        foreach (var token in BrowserExactTokens)
+        {
+            if (string.Equals(normalized, token, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>判断给定 SMTC 来源标识是否属于常见视频播放器或视频客户端。</summary>
+    public static bool IsVideoAppSource(string? sourceId)
+    {
+        if (string.IsNullOrWhiteSpace(sourceId)) return false;
+
+        var normalized = NormalizeSourceKey(sourceId);
+        foreach (var token in VideoAppTokens)
+        {
+            if (sourceId.Contains(token, StringComparison.OrdinalIgnoreCase) ||
+                normalized.Contains(token, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
 
     /// <summary>按 SourceId 认播放器；认不出就给通用画像，并尽量从 SourceId 里拆出进程名。</summary>
     public static PlaybackSourceProfile Resolve(string? sourceId)

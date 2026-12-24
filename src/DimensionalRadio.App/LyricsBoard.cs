@@ -94,9 +94,23 @@ internal sealed class LyricsBoard
         _host = host;
         _panels = host.LyricsPanels;
         host.Changed += OnPluginsChanged;
+        runtime.SettingsChanged += OnSettingsChanged;
 
         _timer = new DispatcherTimer { Interval = Interval };
         _timer.Tick += (_, _) => Tick();
+    }
+
+    private void OnSettingsChanged(object? sender, DimensionalRadio.Core.Storage.RadioSettings settings)
+    {
+        _timer.Dispatcher.BeginInvoke(() =>
+        {
+            var playback = _runtime.State.Playback;
+            if (!playback.HasSession || string.IsNullOrWhiteSpace(playback.Title)) return;
+
+            var allowed = settings.ShouldFetchOnlineLyrics(playback.SourceId);
+            if (allowed && _current is null && _documents.Count == 0)
+                RescanLyrics();
+        });
     }
 
     private void OnPluginsChanged()
@@ -599,12 +613,14 @@ internal sealed class LyricsBoard
 
         _status = "正在找歌词…";
         var requested = DateTimeOffset.Now;
+        var allowOnlineLyrics = _runtime.Settings.ShouldFetchOnlineLyrics(playback.SourceId);
         var request = new LyricRequest(playback.Title, playback.Artist, playback.Album,
             playback.DurationSeconds > 0 ? playback.DurationSeconds : null,
             playback.SourceId, playback.CanonicalTitle, playback.CanonicalArtist, playback.CanonicalAlbum,
             playback.AppleSongId)
         {
-            NetEaseSongId = playback.NetEaseSongId
+            NetEaseSongId = playback.NetEaseSongId,
+            AllowOnlineLyrics = allowOnlineLyrics
         };
 
         // 广播给每个歌词源，源之间互不认识、互不等待：谁先交词谁先上屏，后交的顶先交的。
