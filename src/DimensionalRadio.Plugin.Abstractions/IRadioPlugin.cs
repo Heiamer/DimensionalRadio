@@ -449,6 +449,13 @@ public sealed record LyricRequest(string Title, string Artist, string Album, dou
     /// 网易云歌词源拿它直拉歌词 API，跳过按名字搜索；独立 init 属性保持旧插件二进制兼容。
     /// </summary>
     public string? NetEaseSongId { get; init; }
+
+    /// <summary>
+    /// 宿主按逐应用音源配置裁决的是否允许在线取词；
+    /// null 表示旧版宿主未提供该标志，歌词插件应回退至自身的默认来源过滤规则。
+    /// 独立 init 属性保持旧插件二进制兼容。
+    /// </summary>
+    public bool? AllowOnlineLyrics { get; init; }
 }
 
 /// <summary>逐字的一片：起止秒数和这几个字。</summary>

@@ -35,6 +35,7 @@ public sealed class RadioRuntime : IDisposable
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly SemaphoreSlim _memoryReconcileGate = new(1, 1);
     private readonly object _wallpaperPropertyLock = new();
+    private readonly object _smtcDiscoveryLock = new();
     private readonly CancellationTokenSource _lifetime = new();
 
     private CancellationTokenSource? _appleMatchCts;
@@ -109,6 +110,7 @@ public sealed class RadioRuntime : IDisposable
         _lighting.SetShowActive(settings.Current.ShowEnabled);
         _wallpaper = CreateWallpaper(settings.Current);
         _monitor.IgnoreBrowserSessions = settings.Current.IgnoreBrowserSmtc;
+        _monitor.SourceEnabledEvaluator = sourceId => _settings.Current.IsSmtcSourceEnabled(sourceId);
 
         _monitor.Changed += (_, _) => RequestRefresh();
     }
@@ -640,6 +642,114 @@ public sealed class RadioRuntime : IDisposable
     public Task<bool> TryPreviousAsync() => _monitor.TryPreviousAsync();
     public Task<bool> TryNextAsync() => _monitor.TryNextAsync();
 
+    /// <summary>当前用户手动锁定的 SMTC 规范化音源键；null 表示自动选择（系统焦点优先）。</summary>
+    public string? LockedSmtcSourceKey => _monitor.LockedSourceKey;
+
+    /// <summary>枚举当前所有活跃 SMTC 会话摘要（含已禁用会话）。</summary>
+    public IReadOnlyList<SmtcSessionSummary> GetActiveSmtcSessions() => _monitor.GetActiveSessions();
+
+    /// <summary>异步枚举当前活跃 SMTC 会话并补全尚未缓存的曲目标题。</summary>
+    public Task<IReadOnlyList<SmtcSessionSummary>> GetActiveSmtcSessionsAsync(CancellationToken cancellationToken = default) =>
+        _monitor.GetActiveSessionsAsync(cancellationToken);
+
+    /// <summary>手动锁定到指定 SMTC 音源；若该音源此前被禁用，会自动启用后再锁定。</summary>
+    public void LockSmtcSource(string sourceIdOrKey, string? displayName = null)
+    {
+        var key = PlaybackSourceCatalog.NormalizeSourceKey(sourceIdOrKey);
+        if (key.Length == 0) return;
+
+        if (!_settings.Current.IsSmtcSourceEnabled(sourceIdOrKey))
+        {
+            SetSmtcSourceEnabled(sourceIdOrKey, displayName, enabled: true);
+        }
+
+        _monitor.LockSource(key);
+        RadioLog.Info($"[音源] 已锁定 SMTC 音源：{displayName ?? key}（{key}）");
+        RequestRefresh(force: true);
+    }
+
+    /// <summary>解除 SMTC 音源锁定，恢复系统焦点优先的自动选择策略。</summary>
+    public void UnlockSmtcSource()
+    {
+        if (string.IsNullOrWhiteSpace(_monitor.LockedSourceKey)) return;
+        _monitor.UnlockSource();
+        RadioLog.Info("[音源] 已解除音源锁定，恢复自动选择");
+        RequestRefresh(force: true);
+    }
+
+    /// <summary>快捷启用或屏蔽指定 SMTC 音源；屏蔽当前已锁定音源时自动解除锁定并回退到其余可用音源。</summary>
+    public void SetSmtcSourceEnabled(string sourceIdOrKey, string? displayName, bool enabled)
+    {
+        var key = PlaybackSourceCatalog.NormalizeSourceKey(sourceIdOrKey);
+        if (key.Length == 0) return;
+
+        var settings = Settings.Clone();
+        if (!settings.SmtcSources.TryGetValue(key, out var config))
+        {
+            config = new SmtcSourceConfig();
+            settings.SmtcSources[key] = config;
+        }
+
+        if (string.IsNullOrWhiteSpace(config.DisplayName))
+        {
+            config.DisplayName = !string.IsNullOrWhiteSpace(displayName)
+                ? displayName.Trim()
+                : PlaybackSourceCatalog.Resolve(sourceIdOrKey).DisplayName;
+        }
+
+        config.Enabled = enabled;
+
+        if (!enabled && string.Equals(_monitor.LockedSourceKey, key, StringComparison.OrdinalIgnoreCase))
+            _monitor.UnlockSource();
+
+        RadioLog.Info($"[音源] {(enabled ? "已启用" : "已屏蔽")} SMTC 音源：{config.DisplayName}（{key}）");
+        UpdateSettings(settings);
+    }
+
+    /// <summary>把新发现的活跃 SMTC 应用记入配置表（覆盖项留 null，不改变默认启用/补偿/取词策略）。</summary>
+    private void RecordDiscoveredSmtcSources(IReadOnlyList<SmtcSessionSummary> sessions)
+    {
+        if (sessions.Count == 0) return;
+
+        lock (_smtcDiscoveryLock)
+        {
+            var current = _settings.Current;
+            var needsSave = false;
+
+            foreach (var session in sessions)
+            {
+                if (string.IsNullOrWhiteSpace(session.SourceKey)) continue;
+                if (!current.SmtcSources.TryGetValue(session.SourceKey, out var existing) ||
+                    (string.IsNullOrWhiteSpace(existing.DisplayName) && !string.IsNullOrWhiteSpace(session.DisplayName)))
+                {
+                    needsSave = true;
+                    break;
+                }
+            }
+
+            if (!needsSave) return;
+
+            var updated = current.Clone();
+            foreach (var session in sessions)
+            {
+                if (string.IsNullOrWhiteSpace(session.SourceKey)) continue;
+                if (!updated.SmtcSources.TryGetValue(session.SourceKey, out var entry))
+                {
+                    updated.SmtcSources[session.SourceKey] = new SmtcSourceConfig
+                    {
+                        DisplayName = session.DisplayName
+                    };
+                }
+                else if (string.IsNullOrWhiteSpace(entry.DisplayName) && !string.IsNullOrWhiteSpace(session.DisplayName))
+                {
+                    entry.DisplayName = session.DisplayName;
+                }
+            }
+
+            _settings.Save(updated);
+        }
+    }
+
     /// <summary>
     /// 拖进度条。播放器收到指令后不一定马上把新位置报回来，这里先把锚点挪过去，
     /// 界面当场就跟上；校准那边看到位置和锚点差不多，也不会把这一下判成"时间轴没跟上"。
@@ -814,8 +924,8 @@ public sealed class RadioRuntime : IDisposable
         if (ReadTimelineBest(isApple && _appleClockPending) is not { } timeline) return;
 
         // 播放器报的位置和真正出声之间隔着输出缓冲，各家的缓冲不一样，只能靠听感补。
-        // 设置里那条进度补偿对所有走 SMTC 时间轴的播放器生效，走内存补充器的（网易云、酷狗）不经过这里。
-        var lead = _settings.Current.ProgressLeadMs / 1000.0;
+        // 优先应用当前 SMTC 音源的独立补偿，未覆盖时回退全局进度补偿；走内存补充器的（网易云、酷狗）不经过这里。
+        var lead = _settings.Current.GetEffectiveProgressLeadMs(current.Playback.SourceId) / 1000.0;
         var position = timeline.Position;
         var reportedAt = timeline.ReportedAt;
         var clocked = false;
@@ -2044,7 +2154,8 @@ public sealed class RadioRuntime : IDisposable
             Math.Abs(settings.WallpaperVolume - old.WallpaperVolume) > 0.01;
         var scaleModeChanged = settings.WallpaperScaleMode != old.WallpaperScaleMode;
         var videoLoadModeChanged = settings.WallpaperVideoLoadMode != old.WallpaperVideoLoadMode;
-        var browserFilterChanged = settings.IgnoreBrowserSmtc != old.IgnoreBrowserSmtc;
+        var smtcFilterChanged = settings.IgnoreBrowserSmtc != old.IgnoreBrowserSmtc ||
+                                !AreSmtcSourcesEqual(settings.SmtcSources, old.SmtcSources);
         var lightingChanged =
             settings.LightingTakeoverEnabled != old.LightingTakeoverEnabled ||
             settings.WallpaperLightingEnabled != old.WallpaperLightingEnabled ||
@@ -2071,9 +2182,11 @@ public sealed class RadioRuntime : IDisposable
                 lightingEngine.SetWebLightingEnabled(HasAnyLighting(settings));
         }
 
-        if (browserFilterChanged)
+        if (smtcFilterChanged)
         {
             _monitor.IgnoreBrowserSessions = settings.IgnoreBrowserSmtc;
+            if (_monitor.LockedSourceKey is { } lockedKey && !settings.IsSmtcSourceEnabled(lockedKey))
+                _monitor.UnlockSource();
             _monitor.Refresh();
         }
 
@@ -2157,6 +2270,25 @@ public sealed class RadioRuntime : IDisposable
         RequestRefresh(force: true);
     }
 
+    private static bool AreSmtcSourcesEqual(
+        Dictionary<string, SmtcSourceConfig> left,
+        Dictionary<string, SmtcSourceConfig> right)
+    {
+        if (left.Count != right.Count) return false;
+        foreach (var (key, leftValue) in left)
+        {
+            if (!right.TryGetValue(key, out var rightValue)) return false;
+            if (leftValue.Enabled != rightValue.Enabled ||
+                leftValue.ProgressLeadMs != rightValue.ProgressLeadMs ||
+                leftValue.AllowOnlineLyrics != rightValue.AllowOnlineLyrics ||
+                !string.Equals(leftValue.DisplayName, rightValue.DisplayName, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /// <summary>从播放器快照生成曲目身份，标题和歌手都过一遍清洗。</summary>
     private static TrackIdentity BuildIdentity(PlaybackSnapshot playback) => new(
         playback.Title,
@@ -2211,6 +2343,8 @@ public sealed class RadioRuntime : IDisposable
         await _gate.WaitAsync();
         try
         {
+            RecordDiscoveredSmtcSources(_monitor.GetActiveSessions());
+
             PlaybackSnapshot playback;
             try
             {

@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using DimensionalRadio.Core.Media.Playback;
 using DimensionalRadio.Core.Models;
 using DimensionalRadio.Core.Plugins;
 using DimensionalRadio.Core.Show;
@@ -63,6 +64,30 @@ public enum WindowCloseBehavior
     Ask,
     MinimizeToTray,
     Exit
+}
+
+/// <summary>单个 SMTC 音源应用的独立配置（按规范化应用标识索引）。</summary>
+public sealed class SmtcSourceConfig
+{
+    /// <summary>界面展示用的应用名，首次识别到该应用时自动记录。</summary>
+    public string DisplayName { get; set; } = string.Empty;
+
+    /// <summary>是否启用该应用作为 SMTC 音源；null 表示沿用全局默认策略（受 IgnoreBrowserSmtc 约束）。</summary>
+    public bool? Enabled { get; set; }
+
+    /// <summary>独立进度补偿（毫秒）；null 表示沿用全局 ProgressLeadMs。</summary>
+    public int? ProgressLeadMs { get; set; }
+
+    /// <summary>是否允许该应用获取在线歌词；null 表示按宿主默认策略判定。</summary>
+    public bool? AllowOnlineLyrics { get; set; }
+
+    public SmtcSourceConfig Clone() => new()
+    {
+        DisplayName = DisplayName,
+        Enabled = Enabled,
+        ProgressLeadMs = ProgressLeadMs,
+        AllowOnlineLyrics = AllowOnlineLyrics
+    };
 }
 
 /// <summary>
@@ -364,6 +389,12 @@ public sealed class RadioSettings
     /// <summary>忽略 Chrome、Edge、Firefox 等浏览器的 SMTC 媒体信息，避免网页视频抢占正在播放的音乐。</summary>
     public bool IgnoreBrowserSmtc { get; set; } = true;
 
+    /// <summary>
+    /// 逐应用 SMTC 音源配置表（键为 <see cref="PlaybackSourceCatalog.NormalizeSourceKey"/> 归并后的应用标识）。
+    /// 未单独配置某项字段的应用自动沿用 <see cref="IgnoreBrowserSmtc"/> 与全局 <see cref="ProgressLeadMs"/>。
+    /// </summary>
+    public Dictionary<string, SmtcSourceConfig> SmtcSources { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>全局快捷键总开关。关闭时不注册任何系统热键。</summary>
     public bool HotkeysEnabled { get; set; } = true;
 
@@ -400,7 +431,58 @@ public sealed class RadioSettings
             pair => pair.Key,
             pair => new Dictionary<string, string>(pair.Value, StringComparer.OrdinalIgnoreCase),
             StringComparer.OrdinalIgnoreCase);
+        copy.SmtcSources = SmtcSources.ToDictionary(
+            pair => pair.Key,
+            pair => pair.Value.Clone(),
+            StringComparer.OrdinalIgnoreCase);
         return copy;
+    }
+
+    /// <summary>按原始或规范化 SMTC 标识查找逐应用配置。</summary>
+    public SmtcSourceConfig? GetSmtcSourceConfig(string? sourceId)
+    {
+        var key = PlaybackSourceCatalog.NormalizeSourceKey(sourceId);
+        if (key.Length == 0) return null;
+        return SmtcSources.TryGetValue(key, out var config) ? config : null;
+    }
+
+    /// <summary>判定某 SMTC 音源是否启用：优先采用逐应用开关，未单独配置时回退全局 IgnoreBrowserSmtc。</summary>
+    public bool IsSmtcSourceEnabled(string? sourceId)
+    {
+        var config = GetSmtcSourceConfig(sourceId);
+        if (config?.Enabled is { } explicitEnabled)
+            return explicitEnabled;
+
+        return !IgnoreBrowserSmtc || !PlaybackSourceCatalog.IsBrowserSource(sourceId);
+    }
+
+    /// <summary>获取某 SMTC 音源实际生效的进度补偿（毫秒）：优先逐应用覆盖，否则回退全局 ProgressLeadMs。</summary>
+    public int GetEffectiveProgressLeadMs(string? sourceId)
+    {
+        var config = GetSmtcSourceConfig(sourceId);
+        return config?.ProgressLeadMs ?? ProgressLeadMs;
+    }
+
+    /// <summary>
+    /// 宿主统一裁决某 SMTC 音源是否允许获取在线歌词：
+    /// 1. 若用户在逐应用配置中显式设置了 AllowOnlineLyrics，直接采用；
+    /// 2. 视频应用默认跳过在线取词；
+    /// 3. 浏览器只要在主程序里已启用（单独启用或关闭全局忽略浏览器），即默认允许在线取词；
+    /// 4. 其余音乐播放器默认允许。
+    /// </summary>
+    public bool ShouldFetchOnlineLyrics(string? sourceId)
+    {
+        var config = GetSmtcSourceConfig(sourceId);
+        if (config?.AllowOnlineLyrics is { } explicitAllow)
+            return explicitAllow;
+
+        if (PlaybackSourceCatalog.IsVideoAppSource(sourceId))
+            return false;
+
+        if (PlaybackSourceCatalog.IsBrowserSource(sourceId))
+            return IsSmtcSourceEnabled(sourceId);
+
+        return true;
     }
 
     /// <summary>某块屏实际用的通知贴边：单独设过就用它，否则用共用位置。</summary>
@@ -552,6 +634,17 @@ public sealed class SettingsStore
             settings.PluginValues ?? [], StringComparer.OrdinalIgnoreCase);
         settings.Hotkeys = new Dictionary<string, string>(
             settings.Hotkeys ?? [], StringComparer.OrdinalIgnoreCase);
+
+        var normalizedSources = new Dictionary<string, SmtcSourceConfig>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (rawKey, config) in settings.SmtcSources ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(rawKey) || config is null) continue;
+            var key = PlaybackSourceCatalog.NormalizeSourceKey(rawKey);
+            if (key.Length == 0) continue;
+            normalizedSources[key] = config.Clone();
+        }
+        settings.SmtcSources = normalizedSources;
+
         settings.ShowVinylColor = ShowVinylColors.Normalize(settings.ShowVinylColor);
     }
 

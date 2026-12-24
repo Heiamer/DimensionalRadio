@@ -514,4 +514,19 @@ public partial class NowPlayingView : UserControl
 
         menu.IsOpen = true;
     }
+
+    private async void OnSmtcSourceClick(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not FrameworkElement target || DataContext is not NowPlayingViewModel vm) return;
+
+        var sessions = await vm.GetActiveSmtcSessionsAsync();
+
+        var menu = new ContextMenu
+        {
+            PlacementTarget = target,
+            Placement = PlacementMode.Bottom
+        };
+        vm.PopulateSmtcSourceMenu(menu.Items, sessions);
+        menu.IsOpen = true;
+    }
 }

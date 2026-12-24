@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using DimensionalRadio.Core.Media.Playback;
 using DimensionalRadio.Core.Models;
 using Windows.Media.Control;
@@ -19,21 +20,23 @@ public sealed class SmtcMediaMonitor : IDisposable
 {
     private readonly MediaManager _manager = new();
     private readonly object _artworkLock = new();
+    private readonly ConcurrentDictionary<string, (string Title, string Artist)> _metadataCache = new(StringComparer.OrdinalIgnoreCase);
     private byte[]? _lastArtworkBytes;
     private string _lastTrackKey = string.Empty;
     private CancellationTokenSource? _staleArtworkProbeCts;
+    private string? _focusedSessionId;
+    private string? _lockedSourceKey;
     private bool _started;
     private bool _disposed;
 
-    private static readonly string[] BrowserTokens =
-    [
-        "chrome", "msedge", "edge", "firefox", "brave", "opera", "vivaldi", "arc",
-        "360chrome", "360se", "qqbrowser", "quark", "centbrowser", "sogouexplorer",
-        "liebao", "ucbrowser", "zen", "floorp", "waterfox", "chromium", "yandex", "tor"
-    ];
-
-    /// <summary>是否过滤掉浏览器的 SMTC 会话。</summary>
+    /// <summary>是否过滤掉浏览器的 SMTC 会话（未提供 <see cref="SourceEnabledEvaluator"/> 时的兜底开关）。</summary>
     public bool IgnoreBrowserSessions { get; set; } = true;
+
+    /// <summary>逐应用音源启用判定回调；由宿主按设置表注入，返回 false 表示忽略该会话。</summary>
+    public Func<string, bool>? SourceEnabledEvaluator { get; set; }
+
+    /// <summary>当前用户手动锁定的规范化音源键；null 表示自动选择（系统焦点优先）。</summary>
+    public string? LockedSourceKey => Volatile.Read(ref _lockedSourceKey);
 
     /// <summary>会话开、关、切歌、播放状态变化都会触发。事件在 WinRT 线程上，订阅方自己封送。</summary>
     public event EventHandler? Changed;
@@ -41,15 +44,30 @@ public sealed class SmtcMediaMonitor : IDisposable
     /// <summary>过滤条件变化时手动触发一次重新选会话。</summary>
     public void Refresh() => Raise();
 
+    /// <summary>手动锁定到指定 SMTC 音源（传入原始 AUMID 或规范化键均可）；目标退出时自动解除锁定。</summary>
+    public void LockSource(string? sourceIdOrKey)
+    {
+        var normalized = PlaybackSourceCatalog.NormalizeSourceKey(sourceIdOrKey);
+        Volatile.Write(ref _lockedSourceKey, normalized.Length > 0 ? normalized : null);
+        Raise();
+    }
+
+    /// <summary>解除手动锁定，回到系统焦点优先的自动选择策略。</summary>
+    public void UnlockSource()
+    {
+        if (Interlocked.Exchange(ref _lockedSourceKey, null) is not null)
+            Raise();
+    }
+
     public void Start()
     {
         if (_started || _disposed) return;
 
-        _manager.OnAnySessionOpened += OnSessionChanged;
-        _manager.OnAnySessionClosed += OnSessionChanged;
-        _manager.OnFocusedSessionChanged += OnSessionChanged;
-        _manager.OnAnyMediaPropertyChanged += (_, _) => Raise();
-        _manager.OnAnyPlaybackStateChanged += (_, _) => Raise();
+        _manager.OnAnySessionOpened += OnSessionOpened;
+        _manager.OnAnySessionClosed += OnSessionClosed;
+        _manager.OnFocusedSessionChanged += OnFocusedSessionChanged;
+        _manager.OnAnyMediaPropertyChanged += OnMediaPropertyChanged;
+        _manager.OnAnyPlaybackStateChanged += OnPlaybackStateChanged;
         _manager.Start();
         _started = true;
 
@@ -148,6 +166,10 @@ public sealed class SmtcMediaMonitor : IDisposable
             var playback = control.GetPlaybackInfo();
             var timeline = control.GetTimelineProperties();
             var sourceId = control.SourceAppUserModelId ?? session.Id ?? string.Empty;
+            var title = properties.Title ?? string.Empty;
+            var artist = properties.Artist ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(session.Id))
+                _metadataCache[session.Id] = (title, artist);
             var profile = PlaybackSourceCatalog.Resolve(sourceId, DescribeSource(sourceId));
 
             // 有的播放器把起点设成非零（直播、切片），位置要减掉起点才是"从头算起"。
@@ -203,58 +225,158 @@ public sealed class SmtcMediaMonitor : IDisposable
     }
 
     /// <summary>
-    /// 多播放器同时开着时，优先正在播的那个；都在播或都停着就看系统聚焦的是谁，最后退回任意一个。
+    /// 枚举当前系统中所有活跃 SMTC 会话（含已禁用的），用于音源切换器与音源管理列表。
     /// </summary>
-    private MediaManager.MediaSession? SelectSession()
+    public IReadOnlyList<SmtcSessionSummary> GetActiveSessions()
     {
-        var sessions = _manager.CurrentMediaSessions.Values
-            .Where(session => session.ControlSession is not null)
-            .Where(session => !IgnoreBrowserSessions || !IsBrowserSession(session))
-            .ToArray();
+        if (!_started || _disposed) return [];
+        var (entries, _) = BuildSessionSnapshot(updateLockState: false);
+        return entries.Select(item => item.Summary).ToArray();
+    }
 
-        if (sessions.Length == 0) return null;
-        if (sessions.Length == 1) return sessions[0];
+    /// <summary>
+    /// 异步枚举当前活跃 SMTC 会话，并为尚未缓存曲目标题的会话补读一次媒体属性。
+    /// </summary>
+    public async Task<IReadOnlyList<SmtcSessionSummary>> GetActiveSessionsAsync(CancellationToken cancellationToken = default)
+    {
+        if (!_started || _disposed) return [];
 
-        foreach (var session in sessions)
+        foreach (var session in _manager.CurrentMediaSessions.Values.ToArray())
         {
+            if (cancellationToken.IsCancellationRequested) break;
+            if (session.ControlSession is null || string.IsNullOrWhiteSpace(session.Id)) continue;
+            if (_metadataCache.TryGetValue(session.Id, out var cached) && !string.IsNullOrWhiteSpace(cached.Title)) continue;
+
             try
             {
-                if (session.ControlSession!.GetPlaybackInfo().PlaybackStatus ==
-                    GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing)
-                {
-                    return session;
-                }
+                var props = await session.ControlSession.TryGetMediaPropertiesAsync().AsTask(cancellationToken);
+                if (props is not null)
+                    _metadataCache[session.Id] = (props.Title ?? string.Empty, props.Artist ?? string.Empty);
             }
             catch
             {
-                // 单个会话读失败不影响继续挑别的。
+                // 单个会话读取失败不影响枚举其余会话。
             }
         }
 
-        return sessions[0];
+        return GetActiveSessions();
     }
 
-    private static bool IsBrowserSession(MediaManager.MediaSession session)
+    /// <summary>
+    /// 按确定性优先级挑选当前生效会话：
+    /// 用户锁定（且已启用）> 系统焦点且已启用正在播放 > 其他已启用正在播放 > 系统焦点且已启用暂停 > 其他已启用会话。
+    /// 锁定目标退出或被禁用时自动解除锁定并回退。
+    /// </summary>
+    private MediaManager.MediaSession? SelectSession()
     {
-        string? sourceId = null;
+        var (entries, selectedIndex) = BuildSessionSnapshot(updateLockState: true);
+        return selectedIndex >= 0 ? entries[selectedIndex].Session : null;
+    }
+
+    private (List<(MediaManager.MediaSession Session, SmtcSessionSummary Summary)> Entries, int SelectedIndex)
+        BuildSessionSnapshot(bool updateLockState)
+    {
+        var rawSessions = _manager.CurrentMediaSessions.Values
+            .Where(session => session.ControlSession is not null)
+            .ToArray();
+
+        if (rawSessions.Length == 0)
+        {
+            if (updateLockState)
+                Interlocked.Exchange(ref _lockedSourceKey, null);
+            return ([], -1);
+        }
+
+        var focusedId = ResolveFocusedSessionId();
+        var lockedKey = Volatile.Read(ref _lockedSourceKey);
+        var entries = new List<(MediaManager.MediaSession Session, SmtcSessionSummary Summary)>(rawSessions.Length);
+
+        foreach (var session in rawSessions)
+        {
+            var control = session.ControlSession;
+            if (control is null) continue;
+
+            string sourceId;
+            bool isPlaying;
+            try
+            {
+                sourceId = control.SourceAppUserModelId ?? session.Id ?? string.Empty;
+                isPlaying = control.GetPlaybackInfo().PlaybackStatus ==
+                            GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+            }
+            catch
+            {
+                // 单个会话失效跳过，不影响其他会话。
+                continue;
+            }
+
+            var sessionId = session.Id ?? sourceId;
+            var sourceKey = PlaybackSourceCatalog.NormalizeSourceKey(sourceId);
+            var profile = PlaybackSourceCatalog.Resolve(sourceId, DescribeSource(sourceId));
+            var isFocused = !string.IsNullOrWhiteSpace(focusedId) &&
+                            (string.Equals(sessionId, focusedId, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(sourceId, focusedId, StringComparison.OrdinalIgnoreCase));
+            var isEnabled = IsSourceEnabled(sourceId);
+            var isLocked = !string.IsNullOrWhiteSpace(lockedKey) &&
+                           string.Equals(sourceKey, lockedKey, StringComparison.OrdinalIgnoreCase);
+
+            _metadataCache.TryGetValue(sessionId, out var meta);
+
+            entries.Add((session, new SmtcSessionSummary(
+                SessionId: sessionId,
+                SourceId: sourceId,
+                SourceKey: sourceKey,
+                DisplayName: profile.DisplayName,
+                IsPlaying: isPlaying,
+                Title: meta.Title ?? string.Empty,
+                Artist: meta.Artist ?? string.Empty,
+                IsFocused: isFocused,
+                IsEnabled: isEnabled,
+                IsLocked: isLocked,
+                IsSelected: false)));
+        }
+
+        var summaries = entries.Select(item => item.Summary).ToArray();
+        var outcome = SmtcSessionSelector.Select(summaries, lockedKey);
+
+        if (outcome.ShouldClearLock && updateLockState)
+            Interlocked.CompareExchange(ref _lockedSourceKey, null, lockedKey);
+
+        if (outcome.SelectedIndex >= 0)
+        {
+            var chosen = entries[outcome.SelectedIndex];
+            entries[outcome.SelectedIndex] = (chosen.Session, chosen.Summary with
+            {
+                IsSelected = true,
+                IsLocked = !outcome.ShouldClearLock && chosen.Summary.IsLocked
+            });
+        }
+
+        return (entries, outcome.SelectedIndex);
+    }
+
+    private string? ResolveFocusedSessionId()
+    {
+        var tracked = Volatile.Read(ref _focusedSessionId);
+        if (!string.IsNullOrWhiteSpace(tracked)) return tracked;
+
         try
         {
-            sourceId = session.ControlSession?.SourceAppUserModelId;
+            var focused = _manager.GetFocusedSession();
+            return focused?.Id ?? focused?.ControlSession?.SourceAppUserModelId;
         }
         catch
         {
+            return null;
         }
+    }
 
-        var id = $"{sourceId} {session.Id}";
-        if (string.IsNullOrWhiteSpace(id)) return false;
+    private bool IsSourceEnabled(string sourceId)
+    {
+        if (SourceEnabledEvaluator is { } evaluator)
+            return evaluator(sourceId);
 
-        foreach (var token in BrowserTokens)
-        {
-            if (id.Contains(token, StringComparison.OrdinalIgnoreCase))
-                return true;
-        }
-
-        return false;
+        return !IgnoreBrowserSessions || !PlaybackSourceCatalog.IsBrowserSource(sourceId);
     }
 
     private async Task<byte[]?> ReadArtworkAsync(
@@ -442,7 +564,44 @@ public sealed class SmtcMediaMonitor : IDisposable
     /// <summary>AUMID 形如 "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"，取包名部分当显示名。</summary>
     private static string DescribeSource(string sourceId) => PlaybackSourceCatalog.DescribeUnknown(sourceId);
 
-    private void OnSessionChanged(MediaManager.MediaSession session) => Raise();
+    private void OnSessionOpened(MediaManager.MediaSession session) => Raise();
+
+    private void OnSessionClosed(MediaManager.MediaSession session)
+    {
+        if (!string.IsNullOrWhiteSpace(session.Id))
+        {
+            _metadataCache.TryRemove(session.Id, out _);
+            var focused = Volatile.Read(ref _focusedSessionId);
+            if (string.Equals(focused, session.Id, StringComparison.OrdinalIgnoreCase))
+                Interlocked.CompareExchange(ref _focusedSessionId, null, focused);
+        }
+
+        Raise();
+    }
+
+    private void OnFocusedSessionChanged(MediaManager.MediaSession? session)
+    {
+        var id = session?.Id;
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            try { id = session?.ControlSession?.SourceAppUserModelId; } catch { }
+        }
+        Volatile.Write(ref _focusedSessionId, string.IsNullOrWhiteSpace(id) ? null : id);
+        Raise();
+    }
+
+    private void OnMediaPropertyChanged(
+        MediaManager.MediaSession session,
+        GlobalSystemMediaTransportControlsSessionMediaProperties properties)
+    {
+        if (!string.IsNullOrWhiteSpace(session.Id) && properties is not null)
+            _metadataCache[session.Id] = (properties.Title ?? string.Empty, properties.Artist ?? string.Empty);
+        Raise();
+    }
+
+    private void OnPlaybackStateChanged(
+        MediaManager.MediaSession session,
+        GlobalSystemMediaTransportControlsSessionPlaybackInfo playbackInfo) => Raise();
 
     private void Raise()
     {
@@ -456,9 +615,11 @@ public sealed class SmtcMediaMonitor : IDisposable
 
         if (_started)
         {
-            _manager.OnAnySessionOpened -= OnSessionChanged;
-            _manager.OnAnySessionClosed -= OnSessionChanged;
-            _manager.OnFocusedSessionChanged -= OnSessionChanged;
+            _manager.OnAnySessionOpened -= OnSessionOpened;
+            _manager.OnAnySessionClosed -= OnSessionClosed;
+            _manager.OnFocusedSessionChanged -= OnFocusedSessionChanged;
+            _manager.OnAnyMediaPropertyChanged -= OnMediaPropertyChanged;
+            _manager.OnAnyPlaybackStateChanged -= OnPlaybackStateChanged;
             _started = false;
         }
 

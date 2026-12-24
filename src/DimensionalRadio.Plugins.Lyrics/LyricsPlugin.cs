@@ -88,10 +88,12 @@ public sealed class LyricsPlugin : ILyricsPlugin, IOpenSourcePlugin, ILegalNotic
     {
         if (string.IsNullOrWhiteSpace(request.Title)) return false;
 
-        // 浏览器和视频 App 的 SMTC 标题是视频标题不是歌名，搜出来也必然对不上进度，直接不搜。
-        if (!LyricsSourcePolicy.ShouldFetch(request.PlaybackSourceId))
+        // 优先遵循宿主音源管理的取词许可；旧宿主未提供标志时回退至插件内置默认过滤规则。
+        if (!LyricsSourcePolicy.ShouldFetch(request))
         {
-            _context?.Log($"来源「{request.PlaybackSourceId}」按视频/浏览器处理，跳过取词");
+            _context?.Log(request.AllowOnlineLyrics == false
+                ? $"来源「{request.PlaybackSourceId}」已在宿主音源管理中关闭在线取词，跳过取词"
+                : $"来源「{request.PlaybackSourceId}」按视频/浏览器处理，跳过取词");
             return false;
         }
 

@@ -23,6 +23,7 @@
     <!-- 加载器闸门的用例要拿一个真实插件 DLL 验契约引用，插件工程的输出会一起复制过来 -->
     <ProjectReference Include="..\..\src\DimensionalRadio.Core\DimensionalRadio.Core.csproj" />
     <ProjectReference Include="..\..\src\DimensionalRadio.Plugins.Bilibili\DimensionalRadio.Plugins.Bilibili.csproj" />
+    <ProjectReference Include="..\..\src\DimensionalRadio.Plugins.Lyrics\DimensionalRadio.Plugins.Lyrics.csproj" />
   </ItemGroup>
 
 </Project>

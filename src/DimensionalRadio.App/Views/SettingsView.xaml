@@ -487,6 +487,86 @@
 
                                 <Rectangle Height="1" Fill="{DynamicResource BorderBrush}" />
 
+                                <StackPanel Margin="0,12">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="音源管理" FontSize="{StaticResource Fs13}" />
+                                            <TextBlock Text="按应用单独开关监听、在线歌词与独立进度补偿" Style="{StaticResource Caption}" Margin="0,2,0,0" />
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Style="{StaticResource GhostButton}" Content="刷新"
+                                                Padding="10,4" FontSize="{StaticResource Fs12}" VerticalAlignment="Center"
+                                                Command="{Binding RefreshSmtcSourcesCommand}" />
+                                    </Grid>
+
+                                    <TextBlock Text="暂未检测到媒体应用，播放任意音乐后将自动记录"
+                                               Style="{StaticResource Caption}" Margin="0,10,0,2"
+                                               Visibility="{Binding HasNoSmtcSourceItems, Converter={StaticResource BoolToVisibility}}" />
+
+                                    <ItemsControl ItemsSource="{Binding SmtcSourceItems}" Margin="0,10,0,0"
+                                                  Visibility="{Binding HasSmtcSourceItems, Converter={StaticResource BoolToVisibility}}">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Border Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource BorderBrush}"
+                                                        BorderThickness="1" CornerRadius="{StaticResource R8}"
+                                                        Padding="12,10" Margin="0,0,0,8">
+                                                    <StackPanel>
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding DisplayName}" FontSize="{StaticResource Fs13}" FontWeight="SemiBold"
+                                                                           VerticalAlignment="Center" />
+                                                                <Border Background="{DynamicResource AccentSoftBrush}" CornerRadius="8"
+                                                                        Padding="6,1" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                                        Visibility="{Binding HasStatus, Converter={StaticResource BoolToVisibility}}">
+                                                                    <TextBlock Text="{Binding StatusText}" FontSize="{StaticResource Fs11}"
+                                                                               Foreground="{DynamicResource AccentBrush}" />
+                                                                </Border>
+                                                                <TextBlock Text="{Binding SourceKey}" Style="{StaticResource Caption}"
+                                                                           Margin="8,0,0,0" VerticalAlignment="Center" />
+                                                            </StackPanel>
+                                                            <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <TextBlock Text="在线歌词" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                                                <CheckBox Style="{StaticResource Check}" IsChecked="{Binding AllowOnlineLyrics}"
+                                                                          IsEnabled="{Binding Enabled}" VerticalAlignment="Center" Margin="0,0,14,0" />
+                                                                <TextBlock Text="启用" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                                                <CheckBox Style="{StaticResource Check}" IsChecked="{Binding Enabled}" VerticalAlignment="Center" />
+                                                            </StackPanel>
+                                                        </Grid>
+                                                        <Grid Margin="0,8,0,0" IsEnabled="{Binding Enabled}">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="*" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                                <ColumnDefinition Width="Auto" />
+                                                            </Grid.ColumnDefinitions>
+                                                            <TextBlock Text="进度补偿" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                                            <Slider Grid.Column="1" Style="{StaticResource SliderStyle}" Minimum="-2000" Maximum="2000"
+                                                                    SmallChange="50" LargeChange="200" TickFrequency="50" IsSnapToTickEnabled="True"
+                                                                    Value="{Binding ProgressLeadMs}" VerticalAlignment="Center" />
+                                                            <TextBlock Grid.Column="2" Text="{Binding ProgressLeadText}" Style="{StaticResource Caption}"
+                                                                       Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center"
+                                                                       Margin="10,0,0,0" MinWidth="88" TextAlignment="Right" />
+                                                            <Button Grid.Column="3" Style="{StaticResource GhostButton}" Content="重置"
+                                                                    Padding="8,2" FontSize="{StaticResource Fs11}" Margin="6,0,0,0"
+                                                                    Command="{Binding ResetProgressLeadCommand}"
+                                                                    Visibility="{Binding HasCustomProgressLead, Converter={StaticResource BoolToVisibility}}" />
+                                                        </Grid>
+                                                    </StackPanel>
+                                                </Border>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+
+                                <Rectangle Height="1" Fill="{DynamicResource BorderBrush}" />
+
                                 <Grid Margin="0,12">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />

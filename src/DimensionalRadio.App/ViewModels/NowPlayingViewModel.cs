@@ -9,6 +9,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using DimensionalRadio.App.Views;
 using DimensionalRadio.Core;
+using DimensionalRadio.Core.Media;
 using DimensionalRadio.Core.Media.Comments;
 using DimensionalRadio.Core.Media.Notes;
 using DimensionalRadio.Core.Models;
@@ -184,6 +185,8 @@ public partial class NowPlayingViewModel : ObservableObject, IRefreshable
     [ObservableProperty] private string _artist = string.Empty;
     [ObservableProperty] private string _album = string.Empty;
     [ObservableProperty] private string _sourceName = string.Empty;
+    [ObservableProperty] private bool _isSourceLocked;
+    [ObservableProperty] private string _sourceTooltip = "点击切换或锁定音源";
     [ObservableProperty] private string _playbackText = "无媒体";
     [ObservableProperty] private bool _hasSession;
     [ObservableProperty] private bool _isPlaying;
@@ -273,6 +276,107 @@ public partial class NowPlayingViewModel : ObservableObject, IRefreshable
     internal void OpenLyricsSettingsOrStore() => AutoMatchLyrics();
 
     internal void PopulateLyricSourceMenu(ItemCollection items) => _lyricsBoard.PopulateSourceMenu(items);
+
+    internal Task<IReadOnlyList<SmtcSessionSummary>> GetActiveSmtcSessionsAsync() =>
+        _runtime.GetActiveSmtcSessionsAsync();
+
+    internal void PopulateSmtcSourceMenu(ItemCollection items, IReadOnlyList<SmtcSessionSummary> sessions)
+    {
+        var lockedKey = _runtime.LockedSmtcSourceKey;
+        var isLocked = !string.IsNullOrWhiteSpace(lockedKey);
+
+        var autoItem = new MenuItem
+        {
+            Header = "自动选择（焦点优先）",
+            IsChecked = !isLocked
+        };
+        autoItem.Click += (_, _) =>
+        {
+            _runtime.UnlockSmtcSource();
+            RefreshSourceLockState();
+            ShowFeedback("已恢复自动选择音源");
+        };
+        items.Add(autoItem);
+        items.Add(new Separator());
+
+        if (sessions.Count == 0)
+        {
+            items.Add(new MenuItem { Header = "当前无活跃媒体会话", IsEnabled = false });
+        }
+        else
+        {
+            foreach (var session in sessions)
+            {
+                var status = session.IsPlaying ? "播放中" : "已暂停";
+                var title = string.IsNullOrWhiteSpace(session.Title)
+                    ? string.Empty
+                    : session.Title.Length > 24 ? $" · {session.Title[..24]}…" : $" · {session.Title}";
+                var tags = new List<string>(2);
+                if (session.IsFocused) tags.Add("焦点");
+                if (!session.IsEnabled) tags.Add("已屏蔽");
+                var suffix = tags.Count > 0 ? $"（{string.Join(" / ", tags)}）" : string.Empty;
+
+                var item = new MenuItem
+                {
+                    Header = $"{session.DisplayName} · {status}{title}{suffix}",
+                    IsChecked = session.IsSelected
+                };
+                var captured = session;
+                item.Click += (_, _) =>
+                {
+                    _runtime.LockSmtcSource(captured.SourceId, captured.DisplayName);
+                    RefreshSourceLockState();
+                    ShowFeedback($"已锁定音源「{captured.DisplayName}」");
+                };
+                items.Add(item);
+            }
+        }
+
+        var playback = _runtime.State.Playback;
+        if (playback.HasSession && !string.IsNullOrWhiteSpace(playback.SourceId))
+        {
+            items.Add(new Separator());
+            var currentSourceId = playback.SourceId;
+            var currentSourceName = string.IsNullOrWhiteSpace(playback.SourceName) ? SourceName : playback.SourceName;
+
+            var lockItem = new MenuItem
+            {
+                Header = isLocked ? "解除音源锁定" : $"锁定当前音源（{currentSourceName}）"
+            };
+            lockItem.Click += (_, _) =>
+            {
+                if (isLocked)
+                {
+                    _runtime.UnlockSmtcSource();
+                    ShowFeedback("已解除音源锁定");
+                }
+                else
+                {
+                    _runtime.LockSmtcSource(currentSourceId, currentSourceName);
+                    ShowFeedback($"已锁定音源「{currentSourceName}」");
+                }
+                RefreshSourceLockState();
+            };
+            items.Add(lockItem);
+
+            var disableItem = new MenuItem { Header = $"屏蔽当前音源（{currentSourceName}）" };
+            disableItem.Click += (_, _) =>
+            {
+                _runtime.SetSmtcSourceEnabled(currentSourceId, currentSourceName, enabled: false);
+                RefreshSourceLockState();
+                ShowFeedback($"已屏蔽音源「{currentSourceName}」");
+            };
+            items.Add(disableItem);
+        }
+    }
+
+    private void RefreshSourceLockState()
+    {
+        IsSourceLocked = !string.IsNullOrWhiteSpace(_runtime.LockedSmtcSourceKey);
+        SourceTooltip = IsSourceLocked
+            ? $"已锁定音源：{SourceName}（点击切换或解除锁定）"
+            : "点击切换或锁定音源";
+    }
 
     private void RefreshLyricSource()
     {
@@ -762,6 +866,7 @@ public partial class NowPlayingViewModel : ObservableObject, IRefreshable
         Artist = string.IsNullOrWhiteSpace(playback.Artist) ? "—" : playback.Artist;
         Album = string.IsNullOrWhiteSpace(playback.Album) ? "—" : playback.Album;
         SourceName = string.IsNullOrWhiteSpace(playback.SourceName) ? "—" : playback.SourceName;
+        RefreshSourceLockState();
         var playing = playback.HasSession && playback.IsPlaying;
         HasSession = playback.HasSession;
         IsPlaying = playing;

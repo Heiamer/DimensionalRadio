@@ -119,10 +119,21 @@
                                 <TextBlock Text="{Binding PlaybackText}" FontSize="{StaticResource Fs11}" FontWeight="SemiBold"
                                            Foreground="{DynamicResource AccentBrush}" />
                             </Border>
-                            <Grid Margin="6,0,0,0">
+                            <Grid Margin="6,0,0,0" Cursor="Hand"
+                                  ToolTip="{Binding SourceTooltip}"
+                                  MouseLeftButtonUp="OnSmtcSourceClick">
                                 <Border Style="{StaticResource GlassPillBackdrop}" CornerRadius="{StaticResource R10}" />
-                                <TextBlock Text="{Binding SourceName}" FontSize="{StaticResource Fs11}" Padding="8,3"
-                                           Foreground="{DynamicResource MutedBrush}" />
+                                <StackPanel Orientation="Horizontal" Margin="8,3" VerticalAlignment="Center">
+                                    <TextBlock Text="&#xE72E;" FontFamily="Segoe MDL2 Assets" FontSize="9.5"
+                                               Foreground="{DynamicResource AccentBrush}" VerticalAlignment="Center"
+                                               Margin="0,0,4,0"
+                                               Visibility="{Binding IsSourceLocked, Converter={StaticResource BoolToVisibility}}" />
+                                    <TextBlock Text="{Binding SourceName}" FontSize="{StaticResource Fs11}"
+                                               Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center" />
+                                    <TextBlock Text="&#xE70D;" FontFamily="Segoe MDL2 Assets" FontSize="8"
+                                               Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"
+                                               Margin="4,1,0,0" Opacity="0.8" />
+                                </StackPanel>
                             </Grid>
                             <Grid Margin="6,0,0,0" MaxWidth="112">
                                 <Border Style="{StaticResource GlassPillBackdrop}" CornerRadius="{StaticResource R10}" />
